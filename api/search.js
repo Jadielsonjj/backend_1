@@ -16,6 +16,34 @@ function detectCategory(name) {
   return 'eletronicos';
 }
 
+// Cache simples em memória
+const cache = {};
+const CACHE_TTL = 5 * 60 * 1000; // 5 minutos
+
+// Fila simples para limitar concorrência do Puppeteer
+let puppeteerQueue = Promise.resolve();
+const MAX_CONCURRENT = 1;
+let running = 0;
+
+function enqueuePuppeteer(task) {
+  return new Promise((resolve, reject) => {
+    puppeteerQueue = puppeteerQueue.then(async () => {
+      while (running >= MAX_CONCURRENT) {
+        await new Promise(r => setTimeout(r, 100));
+      }
+      running++;
+      try {
+        const result = await task();
+        resolve(result);
+      } catch (err) {
+        reject(err);
+      } finally {
+        running--;
+      }
+    });
+  });
+}
+
 async function scrapeAmazon(query) {
   const url = 'https://' + AMAZON_DOMAIN + '/s?k=' + encodeURIComponent(query);
   let browser;
@@ -36,7 +64,7 @@ async function scrapeAmazon(query) {
     await page.setUserAgent('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120.0.0.0 Safari/537.36');
     await page.goto(url, { waitUntil: 'networkidle2', timeout: 60000 });
     await page.waitForSelector('.s-asin', { timeout: 30000 }).catch(() => {});
-    await new Promise(resolve => setTimeout(resolve, 3000));
+    // Removido delay artificial para acelerar scraping
     const products = await page.evaluate(function(ASSOCIATE_TAG, AMAZON_DOMAIN) {
       function extractPrice(text) {
         if (!text) return 0;
@@ -118,14 +146,40 @@ module.exports = async (req, res) => {
     return;
   }
   const q = req.query.termo || req.query.q;
-  const limit = parseInt(req.query.limit) || 20;
+  const limit = parseInt(req.query.limit) || 10; // Limite padrão reduzido para 10
   const pagina = parseInt(req.query.pagina) || 1;
   if (!q) {
     res.status(400).json({ error: 'Parametro "termo" ou "q" e obrigatorio' });
     return;
   }
   try {
-    let products = await scrapeAmazon(q);
+    // Verifica cache
+    const cacheKey = q.toLowerCase();
+    const now = Date.now();
+    if (cache[cacheKey] && (now - cache[cacheKey].timestamp < CACHE_TTL)) {
+      const products = cache[cacheKey].data;
+      const offset = (pagina - 1) * limit;
+      const paginatedProducts = products.slice(offset, offset + limit);
+      if (req.query.array === '1') {
+        res.json(paginatedProducts);
+        return;
+      }
+      res.json({
+        success: true,
+        query: q,
+        total: products.length,
+        pagina,
+        limit,
+        results: paginatedProducts,
+        hasMore: offset + limit < products.length
+      });
+      return;
+    }
+    // Não está no cache ou expirou
+    let products = await enqueuePuppeteer(() => scrapeAmazon(q));
+    if (Array.isArray(products) && products.length > 0) {
+      cache[cacheKey] = { data: products, timestamp: now };
+    }
     if (!Array.isArray(products) || products.length === 0) {
       res.status(500).json({ success: false, error: 'Erro ao buscar produtos reais. Nenhum resultado encontrado.' });
       return;
